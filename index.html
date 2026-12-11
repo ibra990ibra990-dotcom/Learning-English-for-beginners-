@@ -841,6 +841,11 @@
         <div id="progressBody"></div>
       </section>
 
+      <div id="webAdSlot" style="display:none; margin:18px 0 8px; text-align:center;">
+        <div style="font-size:0.7rem; color:var(--text-secondary); margin-bottom:4px;">إعلان</div>
+        <div id="container-b7526fdb60c48ff68d874ae16ba25146"></div>
+      </div>
+
       <footer>
         <div><strong>الأكاديمية الملكية لتعلم الإنجليزية PRO</strong> • 16 قسماً احترافياً متكاملاً</div>
         <div style="display:flex; gap:12px;">
@@ -902,6 +907,7 @@ function capPlugin(name) {
 (function setupNativeTTS() {
   const TTS = capPlugin('TextToSpeech');
   if (!TTS) return;
+  const webSynth = window.speechSynthesis, WebUtt = window.SpeechSynthesisUtterance;   // browser engine = fallback
   let seq = 0, active = 0;
   const shim = {
     _voices: [], onvoiceschanged: null,
@@ -915,9 +921,25 @@ function capPlugin(name) {
         category: 'ambient', queueStrategy: 0
       };
       if (u.voice && typeof u.voice._index === 'number') o.voice = u.voice._index;
+      if (typeof u.onstart === 'function') { try { u.onstart({}); } catch (e) {} }
       Promise.resolve().then(() => TTS.speak(o))
         .then(() => { if (id === active) { shim.speaking = false; if (typeof u.onend === 'function') u.onend({}); } })
-        .catch(() => { if (id === active) { shim.speaking = false; if (typeof u.onerror === 'function') u.onerror({}); } });
+        .catch(() => {
+          if (id !== active) return;
+          // Native engine failed -> try the browser's own speech engine
+          try {
+            if (webSynth && WebUtt) {
+              const w = new WebUtt(o.text);
+              w.lang = o.lang; w.rate = o.rate; w.pitch = o.pitch; w.volume = o.volume;
+              w.onend = () => { if (id === active) { shim.speaking = false; if (typeof u.onend === 'function') u.onend({}); } };
+              w.onerror = () => { if (id === active) { shim.speaking = false; if (typeof u.onerror === 'function') u.onerror({}); } };
+              webSynth.speak(w);
+              return;
+            }
+          } catch (e) {}
+          shim.speaking = false;
+          if (typeof u.onerror === 'function') u.onerror({});
+        });
     },
     cancel() {
       active = 0; seq++; shim.speaking = false;
@@ -1068,11 +1090,13 @@ function escapeHtml(str) {
     .replace(/"/g, '&quot;');
 }
 
-function toast(msg) {
+let _toastTimer = null;
+function toast(msg, ms) {
   const el = document.getElementById('toast');
   el.textContent = msg;
   el.style.display = 'block';
-  setTimeout(() => { el.style.display = 'none'; }, 2200);
+  clearTimeout(_toastTimer);
+  _toastTimer = setTimeout(() => { el.style.display = 'none'; }, ms || 2200);
 }
 
 function copyText(txt) {
@@ -1329,8 +1353,18 @@ if ('speechSynthesis' in window) {
 let lastSpokenEn = '';
 let lastSpokenAr = '';
 
+let speakToken = 0, lastSpeechHintAt = 0;
+function speechUnavailableHint(noEngine) {
+  if (Date.now() - lastSpeechHintAt < 20000) return;
+  lastSpeechHintAt = Date.now();
+  toast(noEngine
+    ? '🔇 هذا المتصفح لا يدعم النطق. افتح الموقع من Chrome أو Samsung Internet.'
+    : '🔇 لم يعمل الصوت: ارفع صوت الهاتف، وثبّت «Speech Services by Google» من إعدادات الهاتف (تحويل النص إلى كلام).', 7000);
+}
+
 function speakWithAccent(text, accentLang, mode, ar = '', done = null) {
-  if (!('speechSynthesis' in window)) return;
+  if (!('speechSynthesis' in window)) { speechUnavailableHint(true); return; }
+  const myToken = ++speakToken;
   window.speechSynthesis.cancel();
   clearTimeout(timer);
 
@@ -1362,9 +1396,22 @@ function speakWithAccent(text, accentLang, mode, ar = '', done = null) {
   u.pitch = pitchForVoice(chosenVoice);
   u.rate = rate;
   u.volume = 1.0;
+  let started = false;
+  u.onstart = () => { started = true; };
   u.onend = () => { if (done) done(); };
   u.onerror = () => { if (done) done(); };
-  window.speechSynthesis.speak(u);
+  try { window.speechSynthesis.resume(); } catch (e) {}
+  // small delay after cancel(): some Android browsers drop speech that starts immediately after cancel
+  setTimeout(() => {
+    if (myToken !== speakToken) return;
+    try { window.speechSynthesis.speak(u); } catch (e) { speechUnavailableHint(); }
+  }, 90);
+  setTimeout(() => {
+    if (myToken !== speakToken) return;
+    let speakingNow = false;
+    try { speakingNow = window.speechSynthesis.speaking; } catch (e) {}
+    if (!started && !speakingNow) speechUnavailableHint();
+  }, 3500);
 
   userStats.audioListens = (userStats.audioListens || 0) + 1;
   userStats.xp += 2;
@@ -1372,7 +1419,8 @@ function speakWithAccent(text, accentLang, mode, ar = '', done = null) {
 }
 
 function speakWordByWord() {
-  if (!lastSpokenEn || !('speechSynthesis' in window)) return;
+  if (!('speechSynthesis' in window)) { speechUnavailableHint(true); return; }
+  if (!lastSpokenEn) return;
   stopAudio();
   const words = cleanSpeechText(lastSpokenEn).replace(/[?.!,]/g, '').split(/\s+/).filter(Boolean);
   if (!words.length) return;
@@ -1470,13 +1518,14 @@ function runStep(i) {
 
 function stepAudio(delta) {
   clearTimeout(timer);
-  window.speechSynthesis.cancel();
+  if ('speechSynthesis' in window) window.speechSynthesis.cancel();
   if (!queue.length) return;
   playing = true;
   runStep(Math.max(0, Math.min(queue.length - 1, qIdx + delta)));
 }
 
 function stopAudio() {
+  speakToken++;
   playing = false;
   clearTimeout(timer);
   if ('speechSynthesis' in window) window.speechSynthesis.cancel();
@@ -2842,6 +2891,7 @@ function openLegal(k) {
       '<p><strong>البيانات التي نحفظها:</strong> يتم حفظ تقدمك التعليمي (النقاط، المستويات، سجل الأخطاء) محلياً على جهازك فقط، ولا يتم رفعها إلى خوادمنا.</p>' +
       '<p><strong>الإعلانات:</strong> يعرض التطبيق إعلانات من Google AdMob. قد تستخدم Google معرّف الإعلانات في جهازك وبيانات تقنية (مثل نوع الجهاز وعنوان IP التقريبي) لعرض إعلانات مناسبة وقياس أدائها، وفق سياسة خصوصية Google: policies.google.com/privacy</p>' +
       '<p><strong>التحكم بالإعلانات:</strong> يمكنك إيقاف تخصيص الإعلانات أو إعادة تعيين معرّف الإعلانات من إعدادات جهازك، كما يمكنك إدارة موافقتك عبر نموذج الموافقة عند ظهوره.</p>' +
+      '<p><strong>نسخة الموقع:</strong> عند فتح الموقع من المتصفح تُعرض إعلانات من شبكة Adsterra، وقد تستخدم ملفات تعريف الارتباط (Cookies) ومعرّفات لعرض الإعلانات وقياس أدائها. يمكنك تعطيل ملفات تعريف الارتباط من إعدادات متصفحك.</p>' +
       '<p><strong>الميكروفون والصوت:</strong> يستخدم التطبيق خاصية النطق الصوتي في جهازك لقراءة الكلمات والجمل، ولا يسجّل صوتك.</p>' +
       '<p><strong>الأطفال:</strong> المنصة تعليمية عامة ولا نجمع عمداً بيانات شخصية من الأطفال.</p>' +
       '<p><strong>التواصل:</strong> لأي استفسار عن الخصوصية راسلنا على: <a href="mailto:' + EMAIL + '" style="color:var(--gold-bright);">' + EMAIL + '</a></p>',
@@ -3044,6 +3094,32 @@ function initBackButton() {
   } catch (e) {}
 }
 window.addEventListener('load', initBackButton);
+
+// ==================== WEBSITE ADS (Adsterra) - browser only, never inside the store app ====================
+const WEB_ADS_NATIVE_BANNER = true;   // Native Banner above the footer
+const WEB_ADS_SOCIAL_BAR = true;      // Social Bar (set to false to remove it)
+
+function loadWebAds() {
+  try {
+    const C = window.Capacitor;
+    if (C && C.isNativePlatform && C.isNativePlatform()) return;   // inside the app: AdMob only
+  } catch (e) {}
+  const add = (src, attrs) => {
+    const s = document.createElement('script');
+    s.src = src;
+    Object.keys(attrs || {}).forEach(k => s.setAttribute(k, attrs[k]));
+    document.body.appendChild(s);
+  };
+  if (WEB_ADS_NATIVE_BANNER) {
+    const slot = document.getElementById('webAdSlot');
+    if (slot) slot.style.display = 'block';
+    add('https://bauval.org/21/b7526fdb60c48ff68d874ae16ba25146', { async: '', fetchpriority: 'high', 'data-cfasync': 'false' });
+  }
+  if (WEB_ADS_SOCIAL_BAR) {
+    add('https://bauval.org/14/c7eab5dcf6639eee77acca469cdb0d91', { 'data-cfasync': 'false' });
+  }
+}
+window.addEventListener('load', () => setTimeout(loadWebAds, 1200));
 
 // ==================== INIT ====================
 saveStats();
